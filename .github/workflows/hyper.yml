@@ -1,0 +1,23 @@
+name: hyper
+
+on:
+  workflow_dispatch: {}        # spusta VYHRADNE cron-job.org (kazde 4h). Ziadny schedule/heartbeat.
+
+# ZIADNA concurrency - prekrytie dvoch behov (15 min) je zamerne, nesmie sa zabijat.
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300       # poistka pod GitHub limitom 360; slucka sa aj tak ukonci sama po 4h15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Run hyperscanner
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          EXTRA_CHAT_IDS: ${{ secrets.EXTRA_CHAT_IDS }}
+        run: python scan.py

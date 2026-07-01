@@ -1,0 +1,250 @@
+import requests
+import os
+import re
+import time
+import datetime
+import logging
+import unicodedata
+from zoneinfo import ZoneInfo
+from bs4 import BeautifulSoup
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+)
+
+# ─────────────────────────── KONFIG ───────────────────────────
+TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
+CHAT_ID = os.environ.get("CHAT_ID", "")
+EXTRA_CHAT_IDS = os.environ.get("EXTRA_CHAT_IDS", "")
+
+HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/123.0.0.0 Safari/537.36"}
+PSC = "81105"
+OKRUH = "15"
+SK_TZ = ZoneInfo("Europe/Bratislava")
+
+MAX_RUNTIME = 4 * 3600 + 15 * 60  # 4h15m - potom sa beh sam ukonci (cron ho spusti nanovo)
+SLEEP_BETWEEN_CYCLES = 10         # pauza medzi skenmi (s). Nizsie = riziko IP banu z Bazosu.
+INTER_QUERY_SLEEP = 0.5           # pauza medzi dvoma dotazmi v ramci cyklu
+ERROR_COOLDOWN = 30               # ak Bazos zlyha, pockaj tolkoto a pokracuj v slucke
+
+# Iba iPhone + bicykle, iba ZADARMO
+SEARCH_QUERIES = ["iphone", "bicykel"]
+
+PRODUCT_WORDS = ["iphone", "ajfon", "ifon", "bicykel", "bicykle", "bike", "mtb", "bmx", "ebike", "e-bike"]
+
+# prislusenstvo: ak stoji PRED produktovym slovom -> je to prislusenstvo, prec
+ACCESSORY_WORDS = [
+    "obal", "kryt", "puzdro", "case", "sklo", "folia", "ochranne",
+    "kabel", "nabijacka", "charger", "adapter", "dock",
+    "stojan", "drziak", "drzak", "taska", "kosik", "nosic",
+    "blatnik", "sedlo", "pedal", "retaz", "dusa", "plast",
+    "prilba", "helma", "pumpa", "svetlo", "svetla", "zamok",
+    "sluchadla", "remienok", "naramok", "pasik", "klucenka",
+]
+
+HARD_BLOCK = ["replika", "repliky", "napodobenina", "kopia", "fake", "icloud"]
+
+EMOJI = {"iphone": "📱", "bicykel": "🚲"}
+
+
+# ─────────────────────────── POMOCNE ───────────────────────────
+def norm(s):
+    s = unicodedata.normalize("NFKD", s or "")
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return s.lower()
+
+
+def get_all_chat_ids():
+    ids = []
+    if CHAT_ID:
+        ids.append(CHAT_ID)
+    if EXTRA_CHAT_IDS:
+        for cid in EXTRA_CHAT_IDS.split(","):
+            cid = cid.strip()
+            if cid and cid not in ids:
+                ids.append(cid)
+    return ids
+
+
+def fetch_with_retry(session, url, max_retries=3):
+    """GET na Bazos s retry a kontrolou, ci nevratil blokovaciu stranku."""
+    backoff = [3, 8, 20]
+    last_reason = ""
+    for attempt in range(max_retries):
+        try:
+            r = session.get(url, headers=HEADERS, timeout=15)
+            r.encoding = "utf-8"
+            m = re.search(r"<title[^>]*>(.*?)</title>", r.text, re.IGNORECASE | re.DOTALL)
+            title_text = m.group(1) if m else ""
+            if "bazos" not in title_text.lower():
+                last_reason = f"neplatna stranka (title: {title_text[:50]!r})"
+                raise ValueError(last_reason)
+            return r
+        except Exception as e:
+            last_reason = str(e)
+            logging.warning(f"fetch pokus {attempt + 1}/{max_retries}: {last_reason}")
+            if attempt < max_retries - 1:
+                time.sleep(backoff[attempt])
+    raise RuntimeError(f"fetch zlyhal po {max_retries} pokusoch: {last_reason}")
+
+
+def send_telegram(session, msg):
+    backoff = [2, 5]
+    tg_url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+    for cid in get_all_chat_ids():
+        for attempt in range(3):
+            try:
+                r = session.post(tg_url, data={"chat_id": cid, "text": msg}, timeout=10)
+                r.raise_for_status()
+                break
+            except Exception as e:
+                logging.warning(f"Telegram pokus {attempt + 1}/3 ({cid}): {e}")
+                if attempt < 2:
+                    time.sleep(backoff[attempt])
+
+
+def classify(title):
+    """keep / block_hard / no_product / accessory"""
+    t = norm(title)
+    for w in HARD_BLOCK:
+        if w in t:
+            return "block_hard"
+    prod_hits = [t.find(w) for w in PRODUCT_WORDS if w in t]
+    if not prod_hits:
+        return "no_product"
+    prod_idx = min(prod_hits)
+    acc_hits = [t.find(w) for w in ACCESSORY_WORDS if w in t]
+    if acc_hits and min(acc_hits) < prod_idx:
+        return "accessory"
+    return "keep"
+
+
+def is_free(price_text):
+    p = norm(price_text).strip()
+    if any(k in p for k in ["zadarmo", "zdarma", "darujem", "za odvoz"]):
+        return True
+    digits = re.sub(r"[^\d]", "", p)   # nechaj len cislice: "0 EUR"/"0€"/"0" -> "0"
+    if digits == "0":
+        return True
+    if p == "":                         # prazdna cena -> ber ako zadarmo (povodne spravanie)
+        return True
+    return False
+
+
+def parse_bazos_date(date_text):
+    if not date_text:
+        return None
+    cleaned = date_text.strip().strip("-").strip().strip("[]").strip()
+    m = re.search(r"(\d{1,2})\.(\d{1,2})\.\s*(\d{4})", cleaned)
+    if not m:
+        return None
+    try:
+        return datetime.date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+    except ValueError:
+        return None
+
+
+# ─────────────────────────── JEDEN SKEN ───────────────────────────
+def scan_once(session, seen):
+    today = datetime.datetime.now(SK_TZ).date()
+    new_hits = 0
+
+    for query in SEARCH_QUERIES:
+        url = (
+            f"https://www.bazos.sk/search.php"
+            f"?hledat={requests.utils.quote(query)}"
+            f"&rubriky=www"
+            f"&hlokalita={PSC}"
+            f"&humkreis={OKRUH}"
+            f"&cenaod=0"
+            f"&cenado=0"
+            f"&Submit=H%C4%BEada%C5%A5"
+        )
+        try:
+            r = fetch_with_retry(session, url)
+        except Exception as e:
+            logging.error(f"'{query}': {e}")
+            time.sleep(ERROR_COOLDOWN)
+            continue
+
+        soup = BeautifulSoup(r.text, "html.parser")
+        ads = soup.select(".inzeraty") or soup.find_all(
+            "div", class_=lambda c: c and "inzerat" in c.split())
+
+        for ad in ads:
+            try:
+                title_el = ad.select_one("h2 a") or ad.select_one(".nadpis")
+                if not title_el:
+                    continue
+                href = title_el.get("href", "")
+                idm = re.search(r"/inzerat/(\d+)/", href)
+                if not idm:
+                    continue
+                ad_id = idm.group(1)
+                if ad_id in seen:
+                    continue
+
+                title = title_el.text.strip()
+                if classify(title) != "keep":
+                    continue
+
+                price_el = ad.select_one(".inzeratycena") or ad.select_one(".cena")
+                price = price_el.text.strip() if price_el else ""
+                if not is_free(price):
+                    continue
+
+                date_el = ad.select_one(".velikost10") or ad.select_one(".datum")
+                posted = parse_bazos_date(date_el.text.strip() if date_el else "")
+                if posted != today:      # iba dnesne
+                    continue
+
+                link = href if href.startswith("http") else "https://www.bazos.sk" + href
+                seen.add(ad_id)
+                new_hits += 1
+
+                msg = (
+                    f"⚠️⚠️⚠️⚠️⚠️⚠️⚠️\n"
+                    f"{EMOJI.get(query, '⚡')} HYPER · ZADARMO\n\n"
+                    f"{title}\n\n"
+                    f"{link}"
+                )
+                send_telegram(session, msg)
+                logging.info(f"PING {title[:55]}")
+
+            except Exception as e:
+                logging.error(f"inzerat: {e}")
+                continue
+
+        time.sleep(INTER_QUERY_SLEEP)
+
+    return new_hits
+
+
+# ─────────────────────────── SLUCKA ───────────────────────────
+def main():
+    session = requests.Session()
+    seen = set()
+    start = time.monotonic()
+    cycles = 0
+
+    logging.info(f"Hyperscanner start | ZADARMO only | pauza {SLEEP_BETWEEN_CYCLES}s "
+                 f"| max beh {MAX_RUNTIME // 60} min")
+
+    while time.monotonic() - start < MAX_RUNTIME:
+        cycles += 1
+        try:
+            hits = scan_once(session, seen)
+            if hits:
+                logging.info(f"cyklus {cycles}: {hits} novych | v pamati {len(seen)}")
+        except Exception as e:
+            logging.error(f"cyklus {cycles} zlyhal: {e}")
+            time.sleep(ERROR_COOLDOWN)
+        time.sleep(SLEEP_BETWEEN_CYCLES)
+
+    logging.info(f"Koniec behu po {cycles} cykloch, {(time.monotonic()-start)/60:.0f} min. Cron ma spusti nanovo.")
+
+
+if __name__ == "__main__":
+    main()
