@@ -30,9 +30,13 @@ INTER_QUERY_SLEEP = 0.5           # pauza medzi dvoma dotazmi v ramci cyklu
 ERROR_COOLDOWN = 30               # ak Bazos zlyha, pockaj tolkoto a pokracuj v slucke
 
 # Iba iPhone + bicykle, iba ZADARMO
-SEARCH_QUERIES = ["iphone", "bicykel"]
+SEARCH_QUERIES = ["iphone", "bicykel", "bike"]
 
-PRODUCT_WORDS = ["iphone", "ajfon", "ifon", "bicykel", "bicykle", "bike", "mtb", "bmx", "ebike", "e-bike"]
+PRODUCT_WORDS = [
+    "iphone", "iphon", "ajfon", "ifon", "ipone", "iphione",   # iphone + skomoleniny
+    "bicyk", "bicik", "bycik", "bickel", "bajk",              # bicykel + tvary/preklepy
+    "bike", "mtb", "bmx", "ebike", "e-bike", "elektrobicyk",
+]
 
 # prislusenstvo: ak stoji PRED produktovym slovom -> je to prislusenstvo, prec
 ACCESSORY_WORDS = [
@@ -46,7 +50,7 @@ ACCESSORY_WORDS = [
 
 HARD_BLOCK = ["replika", "repliky", "napodobenina", "kopia", "fake", "icloud"]
 
-EMOJI = {"iphone": "📱", "bicykel": "🚲"}
+EMOJI = {"iphone": "📱", "bicykel": "🚲", "bike": "🚲"}
 
 
 # ─────────────────────────── POMOCNE ───────────────────────────
