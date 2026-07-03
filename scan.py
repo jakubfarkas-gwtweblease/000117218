@@ -2,6 +2,7 @@ import requests
 import os
 import re
 import time
+import random
 import datetime
 import logging
 import unicodedata
@@ -19,15 +20,23 @@ TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 CHAT_ID = os.environ.get("CHAT_ID", "")
 EXTRA_CHAT_IDS = os.environ.get("EXTRA_CHAT_IDS", "")
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/123.0.0.0 Safari/537.36"}
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "sk-SK,sk;q=0.9,cs;q=0.8,en;q=0.5",
+    "Referer": "https://www.bazos.sk/",
+    "Connection": "keep-alive",
+}
 PSC = "81105"
 OKRUH = "15"
 SK_TZ = ZoneInfo("Europe/Bratislava")
 
 MAX_RUNTIME = 4 * 3600 + 15 * 60  # 4h15m - potom sa beh sam ukonci (cron ho spusti nanovo)
-SLEEP_BETWEEN_CYCLES = 10         # pauza medzi skenmi (s). Nizsie = riziko IP banu z Bazosu.
-INTER_QUERY_SLEEP = 0.5           # pauza medzi dvoma dotazmi v ramci cyklu
-ERROR_COOLDOWN = 30               # ak Bazos zlyha, pockaj tolkoto a pokracuj v slucke
+SLEEP_BETWEEN_CYCLES = 30         # zakladna pauza medzi skenmi (s)
+CYCLE_JITTER = 10                 # + nahodne 0..10 s navyse, nech to nevyzera strojovo
+INTER_QUERY_SLEEP = 1.0           # pauza medzi dotazmi v ramci cyklu
+ERROR_COOLDOWN = 30               # ak jeden dotaz zlyha, kratka pauza
+BLOCK_BACKOFF = 300               # ak cely cyklus zlyha (Bazos blokuje), stiahni sa na 5 min
 
 # Iba iPhone + bicykle, iba ZADARMO
 SEARCH_QUERIES = ["iphone", "bicykel", "bike"]
@@ -154,6 +163,7 @@ def parse_bazos_date(date_text):
 def scan_once(session, seen):
     today = datetime.datetime.now(SK_TZ).date()
     new_hits = 0
+    ok_fetches = 0
 
     for query in SEARCH_QUERIES:
         url = (
@@ -168,6 +178,7 @@ def scan_once(session, seen):
         )
         try:
             r = fetch_with_retry(session, url)
+            ok_fetches += 1
         except Exception as e:
             logging.error(f"'{query}': {e}")
             time.sleep(ERROR_COOLDOWN)
@@ -223,7 +234,7 @@ def scan_once(session, seen):
 
         time.sleep(INTER_QUERY_SLEEP)
 
-    return new_hits
+    return new_hits, ok_fetches
 
 
 # ─────────────────────────── SLUCKA ───────────────────────────
@@ -233,19 +244,24 @@ def main():
     start = time.monotonic()
     cycles = 0
 
-    logging.info(f"Hyperscanner start | ZADARMO only | pauza {SLEEP_BETWEEN_CYCLES}s "
+    logging.info(f"Hyperscanner start | ZADARMO only | pauza ~{SLEEP_BETWEEN_CYCLES}-{SLEEP_BETWEEN_CYCLES+CYCLE_JITTER}s "
                  f"| max beh {MAX_RUNTIME // 60} min")
 
     while time.monotonic() - start < MAX_RUNTIME:
         cycles += 1
         try:
-            hits = scan_once(session, seen)
+            hits, ok = scan_once(session, seen)
             if hits:
                 logging.info(f"cyklus {cycles}: {hits} novych | v pamati {len(seen)}")
+            if ok == 0:
+                # cely cyklus prazdny = Bazos nas blokuje -> stiahni sa a nechaj blok povolit
+                logging.warning(f"cyklus {cycles}: 0 odpovedi (blok?) -> pauza {BLOCK_BACKOFF}s")
+                time.sleep(BLOCK_BACKOFF)
+                continue
         except Exception as e:
             logging.error(f"cyklus {cycles} zlyhal: {e}")
             time.sleep(ERROR_COOLDOWN)
-        time.sleep(SLEEP_BETWEEN_CYCLES)
+        time.sleep(SLEEP_BETWEEN_CYCLES + random.uniform(0, CYCLE_JITTER))
 
     logging.info(f"Koniec behu po {cycles} cykloch, {(time.monotonic()-start)/60:.0f} min. Cron ma spusti nanovo.")
 
