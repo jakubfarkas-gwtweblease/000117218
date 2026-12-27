@@ -16,4 +16,4 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt
-      - run: python check_source.py
+      - run: python -u scan.py --probe
