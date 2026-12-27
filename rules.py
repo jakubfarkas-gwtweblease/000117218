@@ -16,18 +16,18 @@ def free(price):
 
 # Exact product names and common Slovak inflections/spelling variants.
 APPLE = (
-    r"(?:i ?phone?|ajfon|ifon|ipone|iphione)(?:y|ov|u|om|e)?(?: ?\d{1,2}(?:s|c|se|pro|max|plus|mini|e)?)?",
-    r"(?:i ?pad|iped|i ?pod)(?:y|u|om|ov|e)?(?: ?\d{1,2})?",
-    r"(?:mac ?book|macbok)(?:air|pro|y|u|om|ov|a)?",
+    r"(?:i ?phone?|ajfon|ifon|ipone|iphione)(?:y|ov|u|om|e)?(?: ?(?:xsmax|xs|xr|x|se|\d{1,2}(?:s|c|se|promax|pro|max|plus|mini|e)?))?",
+    r"(?:i ?pad|iped|i ?pod)(?:y|u|om|ov|e|pro|air|mini|touch)?(?: ?\d{1,2})?",
+    r"(?:mac ?book|macbok|mekbuk)(?:air|pro|y|u|om|ov|a)?",
     r"i ?mac(?:u|y|om|ov)?|mac ?(?:mini|pro|studio|os)|macintosh|mac(?: m[1-9])?",
-    r"(?:apple ?watch|i ?watch)(?: ?\d{1,2})?",
-    r"air ?pods?(?:pro|max| ?[1-4])?",
-    r"apple ?tv|home ?pod(?:mini)?|air ?tags?|(?:apple )?vision ?pro",
+    r"(?:apple ?watch|i ?watch)(?:se|ultra)?(?: ?\d{1,2})?",
+    r"air ?pod(?:s|y|ov|mi)?(?:pro|max)?(?: ?[1-4])?",
+    r"apple ?tv|home ?pod(?:mini)?|air ?tag(?:s|y|ov|om)?|(?:apple )?vision ?pro",
     r"(?:apple )?(?:studio display|pro display xdr)|apple ?pencil|magic (?:mouse|keyboard|trackpad)|air ?port (?:express|extreme)|apple",
 )
 BIKE = (
     r"(?:e ?|elektro ?|dvoj)?(?:bicyk|bicik|bycik|bycyk)(?:el|l|le|la|lu|li|lom|lov|lami|loch|ik|lik|lika|liky|elky|likov|liku|likom)",
-    r"bickel|bicikl|bycikel|bajk(?:y|u|om|ov)?|elektrobajk|bicygl(?:e|y)?",
+    r"bickel|bicikl|bycikel|bicykelik(?:y|ov)?|bajk(?:y|u|om|ov)?|elektrobajk|bicygl(?:e|y)?",
     r"(?:e ?|elektro ?|mountain ?|city ?|road ?|gravel ?|fat ?|trekking ?)?bike(?:s|y|u|om|ov)?",
     r"mtb|bmx|gravel(?:ak)?|cestak|horsak|horsky bicykel|celoodpruzeny bicykel|cyklokros|skladaci bicykel",
 )
@@ -59,14 +59,15 @@ COMPAT = re.compile(r"\b(?:pre|na|ku|k|z|zo|pod|od|do|vhodn\w* pre|kompatibiln\w
 BUNDLE = wordset((r"obe|oboje|oba|obidv\w*|obidva|obaja|aj s|vratane|spolu s|spolu aj|sucastou je aj",))
 OFFER = re.compile(r"\b(?:darujem|prenecham|posuniem|ponukam|pridam|venujem|dam|odovzdam|aj|a|plus|samotn\w*|vratane)(?: \w+){0,3} $")
 EXPLICIT_PART = re.compile(r"\b(?:iba|len|samotn\w*) (?:obal\w*|kryt\w*|puzdr\w*|sklo|krabic\w*|ram|koles\w*|diel\w*)\b")
-MODEL = re.compile(r"^(?:(?:pro|max|plus|mini|ultra|air|se|xs|xr|x|s|\d+(?:gb|tb|s|pro)?) )*$")
+MODEL = re.compile(r"^(?:(?:pro|max|plus|mini|ultra|air|se|xs|xr|x|\d+(?:gb|tb|s|pro)?) )*$")
 
 
 def matches(title, description):
     """Prefer recall. Reject standalone parts only when there is clear evidence."""
-    t, body = norm(title.replace("+"," plus ")), norm(description.replace("+"," plus "))
+    t, body = norm(title.replace("+"," a ")), norm(description.replace("+"," a "))
     combined = t + " " + body
-    if WANTED.search(t) or WANTED.search(body):
+    if (WANTED.search(t) or WANTED.search(body)) and not re.search(
+            r"\b(?:darujem|posuniem|venujem|kto si vezme|kto si zoberie)\b", combined):
         return None
     for label, pattern in (("Apple", APPLE_RE), ("Bicykel", BIKE_RE)):
         other = IRRELEVANT.sub(" ", combined)
@@ -96,7 +97,7 @@ def matches(title, description):
                         r"\b(?:darujem|pridam|posuniem|venujem|funguje|funkcn\w*|odblokovan\w*)\b", after):
                     continue
                 trailing = PART.search(after)
-                if trailing and MODEL.fullmatch(after[:trailing.start()]):
+                if trailing and not after.startswith("plus ") and MODEL.fullmatch(after[:trailing.start()]):
                     continue
                 return label
     if BRAND.search(combined) and SPEC.search(combined) and not PART.search(t):

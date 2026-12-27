@@ -18,6 +18,20 @@ CARD = Card("41","https://deti.bazos.sk/inzerat/41/darujem.php","Za odvoz","Pekn
 
 
 class Selection(unittest.TestCase):
+    def test_bundles_without_other_hints(self):
+        for phrase in ("iPhone s obalom", "iPhone X s krytom", "iPhone 14 Pro s obalom",
+                       "iPhone SE s nabíjačkou", "iPhone a obal", "iPad s puzdrom",
+                       "obal iPhone darujem obe", "iPhone + kryt", "iPhone plus kryt", "iPhone aj s obalom",
+                       "iPhone X spolu s puzdrom", "Apple Watch s remienkom"):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(matches(phrase,""),"Apple")
+                self.assertEqual(matches("Rôzne", "Darujem " + phrase),"Apple")
+        for phrase in ("bicykel s pumpou", "bicykel s prilbou", "bicykel s košíkom",
+                       "bicykel s blatníkmi", "bicykel s nosičom", "bicykel s kolesami"):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(matches(phrase,""),"Bicykel")
+                self.assertEqual(matches("Darujem",phrase),"Bicykel")
+
     def test_device_bundles(self):
         for title,body in [
             ("iPhone s obalom", "darujem oboje"),
@@ -40,8 +54,8 @@ class Selection(unittest.TestCase):
 
     def test_apple(self):
         for name in ("Apple","IPHONE11","i-phone","iPhon","ajfon","ifon","ipone","iphione",
-                     "iPad","iPad Pro","iPod","Apple Watch","Apple TV","Macbook Pro","iMac",
-                     "Mac Studio","mac mini","AirPods Pro","AirTag","HomePod","Apple Pencil",
+                     "iPhoneX","iPhone11ProMax","iPhoneXR","iPad","iPadPro","iPad Pro","iPod","Apple Watch","Apple TV","Macbook Pro","iMac",
+                     "Mac Studio","mac mini","AirPods Pro","Airpody","AirTag","AirTagy","HomePod","Apple Pencil",
                      "Vision Pro","Apple Magic Keyboard","Magic Mouse","Apple Studio Display"):
             with self.subTest(product=name):
                 self.assertEqual(matches("Rôzne",f"Darujem starý {name}."),"Apple")
