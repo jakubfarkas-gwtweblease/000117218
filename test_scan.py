@@ -23,6 +23,11 @@ class Selection(unittest.TestCase):
             ("iPhone s obalom", "darujem oboje"),
             ("Obal iPhone", "Darujem obe"),
             ("Obal + iPhone", "Posuniem obidva"),
+            ("Obal + iPhone 12", "Posuniem"),
+            ("Obal iPhone a telefón", "Darujem"),
+            ("iPhone displej rozbitý", "Ale mobil funguje"),
+            ("Kryt a mobil iPhone", ""),
+            ("Starší iPhone X", "Len kryt je poškodený, telefón funguje."),
             ("Obal na iPhone", "Darujem aj telefón, oboje spolu."),
             ("Obal na telefón a iPhone", "oba sú zachovalé"),
             ("Darujem obal a iPhone X", ""),
@@ -45,7 +50,7 @@ class Selection(unittest.TestCase):
         for value in ("bicykel s pumpou","Detské bicykle","bycikel","bicikel","bicyklík",
                       "cyklo, elektrobicykel","e-bike","ebike","bike","bajk","BMX","MTB",
                       "gravel","cesták","horský Trek","Cube, veľkosť rámu L",
-                      "pumpa a bicykel","Pumpa na bicykel, darujem obe"):
+                      "pumpa a bicykel","Pumpa na bicykel, darujem obe", "Pumpa + bicykel", "bicykel, brzdy OK", "bicykel kolesá 26 palcov"):
             with self.subTest(value=value):
                 self.assertEqual(matches("Darujem veci",value),"Bicykel")
 
@@ -218,12 +223,23 @@ class DeliveryChecks(unittest.TestCase):
         data.listings.return_value = {"41":CARD}
         data.detail.return_value = ("Za odvoz","Darujem starý iPhone s obalom a bicykel s pumpou")
         scanner = Scanner(data,self.bot())
-        for s in (scanner,scanner,Scanner(data,self.bot())):
-            s.scan(lambda:MOMENT)
+        scanner.scan(lambda:MOMENT)
+        scanner.scan(lambda:MOMENT)
+        Scanner(data,self.bot()).scan(lambda:MOMENT)
         self.assertEqual(data.detail.call_count,1)
         self.assertEqual(self.tg.post.call_count,1)
         self.assertIn("Nájdené 13:35:46",self.tg.post.call_args.kwargs["json"]["text"])
         self.assertIn(CARD.url,self.tg.post.call_args.kwargs["json"]["text"])
+
+    @patch("delivery.time.sleep")
+    def test_overlapping_scanners_cannot_post_twice(self,sleep):
+        data = Mock()
+        data.listings.return_value = {"41":CARD}
+        data.detail.return_value = ("Za odvoz","Darujem starý iPhone s obalom a bicykel s pumpou")
+        first, stale = Scanner(data,self.bot()), Scanner(data,self.bot())
+        first.scan(lambda:MOMENT)
+        stale.scan(lambda:MOMENT)
+        self.tg.post.assert_called_once()
 
     def test_unrelated_cached_then_edited(self):
         data = Mock()

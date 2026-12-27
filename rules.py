@@ -64,7 +64,7 @@ MODEL = re.compile(r"^(?:(?:pro|max|plus|mini|ultra|air|se|xs|xr|x|s|\d+(?:gb|tb
 
 def matches(title, description):
     """Prefer recall. Reject standalone parts only when there is clear evidence."""
-    t, body = norm(title), norm(description)
+    t, body = norm(title.replace("+"," plus ")), norm(description.replace("+"," plus "))
     combined = t + " " + body
     if WANTED.search(t) or WANTED.search(body):
         return None
@@ -72,7 +72,10 @@ def matches(title, description):
         other = IRRELEVANT.sub(" ", combined)
         if not pattern.search(other):
             continue
-        if BUNDLE.search(combined) or re.search(r"\b(?:obal|kryt|pumpa|prilba) (?:a|plus) ", combined):
+        if BUNDLE.search(combined) or re.search(
+                r"\b(?:(?:obal|kryt|pumpa|prilba) (?:a|plus) |(?:a|aj|plus) (?:mobil|telefon|bicykel|iphone)\b|"
+                r"(?:telefon|mobil|bicykel) (?:je )?(?:funguje|funkcn\w*|pojazdn\w*)|"
+                r"(?:brzdy|kolesa|displej) (?:su |je )?(?:ok|rozbit\w*|funkcn\w*|\d+))", combined):
             return label
         if (EXPLICIT_PART.search(combined) or re.search(
                 r"\b(?:bez telefonu|telefon nie je sucastou|bicykel nie je sucastou|bez bicykla)\b", combined)):
