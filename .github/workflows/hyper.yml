@@ -1,23 +1,39 @@
 name: hyper
-
 on:
-  workflow_dispatch: {}        # spusta VYHRADNE cron-job.org (kazde 4h). Ziadny schedule/heartbeat.
+  workflow_dispatch: {}
+concurrency:
+  group: hyper-single-writer
+  cancel-in-progress: false
 
-# ZIADNA concurrency - prekrytie dvoch behov (15 min) je zamerne, nesmie sa zabijat.
+permissions:
+  contents: write
 
 jobs:
   scan:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 300       # poistka pod GitHub limitom 360; slucka sa aj tak ukonci sama po 4h15
+    timeout-minutes: 325
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - name: Run hyperscanner
+      - name: Check selection and duplicate protection
+        run: python -m unittest -q
+      - name: Verify storage and Telegram configuration
         env:
+          GH_TOKEN: ${{ github.token }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           EXTRA_CHAT_IDS: ${{ secrets.EXTRA_CHAT_IDS }}
-        run: python scan.py
+        run: python -u preflight.py
+      - name: Watch new free listings
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          EXTRA_CHAT_IDS: ${{ secrets.EXTRA_CHAT_IDS }}
+        run: python -u scan.py --live

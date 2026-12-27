@@ -1,270 +1,156 @@
-import requests
-import os
-import re
-import time
-import random
-import datetime
+"""HYPER. Run with --probe for read-only diagnostics. Sending requires --live."""
+import argparse
+import datetime as dt
 import logging
-import unicodedata
-from zoneinfo import ZoneInfo
-from bs4 import BeautifulSoup
+import time
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%H:%M:%S",
-)
+from delivery import Delivery, StorageFailure
+from rules import matches
+from source import Source, SourceError, now
 
-# ─────────────────────────── KONFIG ───────────────────────────
-TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
-CHAT_ID = os.environ.get("CHAT_ID", "")
-EXTRA_CHAT_IDS = os.environ.get("EXTRA_CHAT_IDS", "")
-
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "sk-SK,sk;q=0.9,cs;q=0.8,en;q=0.5",
-    "Referer": "https://www.bazos.sk/",
-    "Connection": "keep-alive",
-}
-PSC = "81105"
-OKRUH = "15"
-SK_TZ = ZoneInfo("Europe/Bratislava")
-
-MAX_RUNTIME = 4 * 3600 + 15 * 60  # 4h15m - potom sa beh sam ukonci (cron ho spusti nanovo)
-SLEEP_BETWEEN_CYCLES = 30         # zakladna pauza medzi skenmi (s)
-CYCLE_JITTER = 10                 # + nahodne 0..10 s navyse, nech to nevyzera strojovo
-INTER_QUERY_SLEEP = 1.0           # pauza medzi dotazmi v ramci cyklu
-ERROR_COOLDOWN = 30               # ak jeden dotaz zlyha, kratka pauza
-BLOCK_BACKOFF = 300               # ak cely cyklus zlyha (Bazos blokuje), stiahni sa na 5 min
-
-# Iba iPhone + bicykle, iba ZADARMO
-SEARCH_QUERIES = ["iphone", "bicykel", "bike"]
-
-PRODUCT_WORDS = [
-    "iphone", "iphon", "ajfon", "ifon", "ipone", "iphione",   # iphone + skomoleniny
-    "bicyk", "bicik", "bycik", "bickel", "bajk",              # bicykel + tvary/preklepy
-    "bike", "mtb", "bmx", "ebike", "e-bike", "elektrobicyk",
-]
-
-# prislusenstvo: ak stoji PRED produktovym slovom -> je to prislusenstvo, prec
-ACCESSORY_WORDS = [
-    "obal", "kryt", "puzdro", "case", "sklo", "folia", "ochranne",
-    "kabel", "nabijacka", "charger", "adapter", "dock",
-    "stojan", "drziak", "drzak", "taska", "kosik", "nosic",
-    "blatnik", "sedlo", "pedal", "retaz", "dusa", "plast",
-    "prilba", "helma", "pumpa", "svetlo", "svetla", "zamok",
-    "sluchadla", "remienok", "naramok", "pasik", "klucenka",
-]
-
-HARD_BLOCK = ["replika", "repliky", "napodobenina", "kopia", "fake", "icloud"]
-
-EMOJI = {"iphone": "📱", "bicykel": "🚲", "bike": "🚲"}
+LOG = logging.getLogger("scan")
+INTERVAL = 25
+REFRESH = 1800
 
 
-# ─────────────────────────── POMOCNE ───────────────────────────
-def norm(s):
-    s = unicodedata.normalize("NFKD", s or "")
-    s = "".join(c for c in s if not unicodedata.combining(c))
-    return s.lower()
+def message(card, title, description, label, found):
+    header = f"⚡ HYPER · {label} · ZADARMO\n\n{title[:240]}\n\n"
+    footer = f"\n\n{card.location[:100]}\n🕒 Nájdené {found:%H:%M:%S}\n{card.url}"
+    # Telegram counts UTF-16 units. Always keep the link in the same alert.
+    size = 4096 - len((header+footer).encode("utf-16-le"))//2
+    raw = description.encode("utf-16-le")
+    if len(raw) > size*2:
+        description = raw[:max(0,size-1)*2].decode("utf-16-le", errors="ignore") + "…"
+    return header + description + footer
 
 
-def get_all_chat_ids():
-    ids = []
-    if CHAT_ID:
-        ids.append(CHAT_ID)
-    if EXTRA_CHAT_IDS:
-        for cid in EXTRA_CHAT_IDS.split(","):
-            cid = cid.strip()
-            if cid and cid not in ids:
-                ids.append(cid)
-    return ids
+def duration(start):
+    # External dispatch at local 00/04/08/12/16/20. Serialize jobs at the
+    # workflow level. A mid-cycle deployment hands over at the next boundary.
+    following = start.replace(minute=0,second=0,microsecond=0) + dt.timedelta(hours=4-start.hour%4)
+    return int(following.timestamp() - start.timestamp()) + 90
 
 
-def fetch_with_retry(session, url, max_retries=3):
-    """GET na Bazos s retry a kontrolou, ci nevratil blokovaciu stranku."""
-    backoff = [3, 8, 20]
-    last_reason = ""
-    for attempt in range(max_retries):
-        try:
-            r = session.get(url, headers=HEADERS, timeout=15)
-            r.encoding = "utf-8"
-            m = re.search(r"<title[^>]*>(.*?)</title>", r.text, re.IGNORECASE | re.DOTALL)
-            title_text = m.group(1) if m else ""
-            if "bazos" not in title_text.lower():
-                last_reason = f"neplatna stranka (title: {title_text[:50]!r})"
-                raise ValueError(last_reason)
-            return r
-        except Exception as e:
-            last_reason = str(e)
-            logging.warning(f"fetch pokus {attempt + 1}/{max_retries}: {last_reason}")
-            if attempt < max_retries - 1:
-                time.sleep(backoff[attempt])
-    raise RuntimeError(f"fetch zlyhal po {max_retries} pokusoch: {last_reason}")
+class Scanner:
+    def __init__(self, source, delivery=None):
+        self.source = source
+        self.delivery = delivery
+        self.cache = {}
+        self.first = {}
+        self.held = {}
+        self.day = None
 
-
-def send_telegram(session, msg):
-    backoff = [2, 5]
-    tg_url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-    for cid in get_all_chat_ids():
-        for attempt in range(3):
-            try:
-                r = session.post(tg_url, data={"chat_id": cid, "text": msg}, timeout=10)
-                r.raise_for_status()
+    def scan(self, clock=now):
+        started = time.monotonic()
+        today = clock().date()
+        if self.day != today:
+            self.cache.clear()
+            self.first.clear()
+            self.held.clear()
+            self.day = today
+        cards = self.source.listings(today)
+        found = clock()
+        if found.date() != today:
+            return dict(total=0, checked=0, hits=0, sent=0, failed=0, pending=0)
+        if self.delivery:
+            self.delivery.start(cards)
+        fresh, old = [], []
+        for key, card in cards.items():
+            if self.delivery and self.delivery.done(key):
+                continue
+            self.first.setdefault(key,found)
+            if self.held.get(key,0) > started:
+                continue
+            last = self.cache.get(key)
+            if last is None or last[0] != card.signature:
+                fresh.append(card)
+            elif started - last[1] >= REFRESH:
+                old.append(card)
+        checked = hits = sent = failed = 0
+        # The newest cards are first. A detail outage cannot permanently hide
+        # an ad or use the entire next interval for re-reading old listings.
+        selected = fresh[:10] if fresh else old[:1]
+        for card in selected:
+            if time.monotonic() - started > INTERVAL - 4 or clock().date() != today:
                 break
-            except Exception as e:
-                logging.warning(f"Telegram pokus {attempt + 1}/3 ({cid}): {e}")
-                if attempt < 2:
-                    time.sleep(backoff[attempt])
-
-
-def classify(title):
-    """keep / block_hard / no_product / accessory"""
-    t = norm(title)
-    for w in HARD_BLOCK:
-        if w in t:
-            return "block_hard"
-    prod_hits = [t.find(w) for w in PRODUCT_WORDS if w in t]
-    if not prod_hits:
-        return "no_product"
-    prod_idx = min(prod_hits)
-    acc_hits = [t.find(w) for w in ACCESSORY_WORDS if w in t]
-    if acc_hits and min(acc_hits) < prod_idx:
-        return "accessory"
-    return "keep"
-
-
-def is_free(price_text):
-    p = norm(price_text).strip()
-    if any(k in p for k in ["zadarmo", "zdarma", "darujem", "za odvoz"]):
-        return True
-    digits = re.sub(r"[^\d]", "", p)   # nechaj len cislice: "0 EUR"/"0€"/"0" -> "0"
-    if digits == "0":
-        return True
-    if p == "":                         # prazdna cena -> ber ako zadarmo (povodne spravanie)
-        return True
-    return False
-
-
-def parse_bazos_date(date_text):
-    if not date_text:
-        return None
-    cleaned = date_text.strip().strip("-").strip().strip("[]").strip()
-    m = re.search(r"(\d{1,2})\.(\d{1,2})\.\s*(\d{4})", cleaned)
-    if not m:
-        return None
-    try:
-        return datetime.date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
-    except ValueError:
-        return None
-
-
-# ─────────────────────────── JEDEN SKEN ───────────────────────────
-def scan_once(session, seen):
-    today = datetime.datetime.now(SK_TZ).date()
-    new_hits = 0
-    ok_fetches = 0
-
-    for query in SEARCH_QUERIES:
-        url = (
-            f"https://www.bazos.sk/search.php"
-            f"?hledat={requests.utils.quote(query)}"
-            f"&rubriky=www"
-            f"&hlokalita={PSC}"
-            f"&humkreis={OKRUH}"
-            f"&cenaod=0"
-            f"&cenado=0"
-            f"&Submit=H%C4%BEada%C5%A5"
-        )
-        try:
-            r = fetch_with_retry(session, url)
-            ok_fetches += 1
-        except Exception as e:
-            logging.error(f"'{query}': {e}")
-            time.sleep(ERROR_COOLDOWN)
-            continue
-
-        soup = BeautifulSoup(r.text, "html.parser")
-        ads = soup.select(".inzeraty") or soup.find_all(
-            "div", class_=lambda c: c and "inzerat" in c.split())
-
-        for ad in ads:
+            key = card.id
             try:
-                title_el = ad.select_one("h2 a") or ad.select_one(".nadpis")
-                if not title_el:
-                    continue
-                href = title_el.get("href", "")
-                idm = re.search(r"/inzerat/(\d+)/", href)
-                if not idm:
-                    continue
-                ad_id = idm.group(1)
-                if ad_id in seen:
-                    continue
-
-                title = title_el.text.strip()
-                if classify(title) != "keep":
-                    continue
-
-                price_el = ad.select_one(".inzeratycena") or ad.select_one(".cena")
-                price = price_el.text.strip() if price_el else ""
-                if not is_free(price):
-                    continue
-
-                date_el = ad.select_one(".velikost10") or ad.select_one(".datum")
-                posted = parse_bazos_date(date_el.text.strip() if date_el else "")
-                if posted != today:      # iba dnesne
-                    continue
-
-                link = href if href.startswith("http") else "https://www.bazos.sk" + href
-                seen.add(ad_id)
-                new_hits += 1
-
-                msg = (
-                    f"⚠️⚠️⚠️⚠️⚠️⚠️⚠️\n"
-                    f"{EMOJI.get(query, '⚡')} HYPER · ZADARMO\n\n"
-                    f"{title}\n\n"
-                    f"{link}"
-                )
-                send_telegram(session, msg)
-                logging.info(f"PING {title[:55]}")
-
-            except Exception as e:
-                logging.error(f"inzerat: {e}")
+                pair = self.source.detail(card)
+            except SourceError as ex:
+                if ex.delay:
+                    raise
+                failed += 1
+                self.held[key] = time.monotonic()+40
+                LOG.warning("Retry detail later: %s", ex)
                 continue
+            checked += 1
+            if pair and (kind := matches(*pair)):
+                hits += 1
+                if self.delivery:
+                    body = message(card,*pair,kind,self.first[key])
+                    sent += self.delivery.deliver(key,body,lambda: clock().date() == today)
+                    if not self.delivery.done(key):
+                        self.held[key] = time.monotonic()+INTERVAL
+                        continue
+            self.cache[key] = card.signature,time.monotonic()
+        return dict(total=len(cards), checked=checked, hits=hits, sent=sent, failed=failed,
+                    pending=max(0,len(fresh)-checked))
 
-        time.sleep(INTER_QUERY_SLEEP)
 
-    return new_hits, ok_fetches
-
-
-# ─────────────────────────── SLUCKA ───────────────────────────
 def main():
-    session = requests.Session()
-    seen = set()
-    start = time.monotonic()
-    cycles = 0
-
-    logging.info(f"Hyperscanner start | ZADARMO only | pauza ~{SLEEP_BETWEEN_CYCLES}-{SLEEP_BETWEEN_CYCLES+CYCLE_JITTER}s "
-                 f"| max beh {MAX_RUNTIME // 60} min")
-
-    while time.monotonic() - start < MAX_RUNTIME:
-        cycles += 1
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--probe", action="store_true")
+    mode.add_argument("--live", action="store_true")
+    parser.add_argument("--cycles",type=int,default=0)
+    args = parser.parse_args()
+    limit = args.cycles or (2 if args.probe else 0)
+    if limit < 0:
+        parser.error("cycles must be positive")
+    start = now()
+    deadline = time.monotonic() + duration(start)
+    scanner = Scanner(Source())
+    previous = None
+    good = failures = read = 0
+    LOG.info("Starting %s. Target interval %ds. Local time %s", "live" if args.live else "probe", INTERVAL, start.strftime("%H:%M:%S"))
+    while time.monotonic() < deadline or (limit and not good):
+        tick = time.monotonic()
         try:
-            hits, ok = scan_once(session, seen)
-            if hits:
-                logging.info(f"cyklus {cycles}: {hits} novych | v pamati {len(seen)}")
-            if ok == 0:
-                # cely cyklus prazdny = Bazos nas blokuje -> stiahni sa a nechaj blok povolit
-                logging.warning(f"cyklus {cycles}: 0 odpovedi (blok?) -> pauza {BLOCK_BACKOFF}s")
-                time.sleep(BLOCK_BACKOFF)
-                continue
-        except Exception as e:
-            logging.error(f"cyklus {cycles} zlyhal: {e}")
-            time.sleep(ERROR_COOLDOWN)
-        time.sleep(SLEEP_BETWEEN_CYCLES + random.uniform(0, CYCLE_JITTER))
-
-    logging.info(f"Koniec behu po {cycles} cykloch, {(time.monotonic()-start)/60:.0f} min. Cron ma spusti nanovo.")
+            if args.live and scanner.delivery is None:
+                scanner.delivery = Delivery.from_env()
+            result = scanner.scan()
+            good += 1
+            read += result["checked"]
+            elapsed = time.monotonic() - tick
+            span = f"{tick-previous:.2f}" if previous else "-"
+            if good <= 3 or good%20 == 0 or result["hits"] or result["failed"] or failures:
+                LOG.info("Round %d start-gap=%ss work=%.2fs %s", good, span, elapsed, result)
+            previous = tick
+            failures = 0
+            if limit and good >= limit:
+                if args.probe and result["total"] and not read:
+                    raise RuntimeError("no details were readable")
+                return
+            delay = max(1, INTERVAL-elapsed)
+        except (StorageFailure,SourceError) as error:
+            failures += 1
+            if isinstance(error,StorageFailure):
+                scanner.delivery = None
+            delay = max(getattr(error,"delay",0),min(300,INTERVAL*2**min(4, failures-1)))
+            LOG.warning("Paused: %s. Retry in %ds",error,delay)
+            if args.probe or (limit and failures >= 3):
+                raise
+        time.sleep(max(0,min(delay,deadline-time.monotonic())))
+    LOG.info("Stopped after %d successful rounds",good)
+    if not good:
+        raise RuntimeError("no successful round")
 
 
 if __name__ == "__main__":
-    main()
+    logging.basicConfig(level=logging.INFO,format="%(asctime)s %(message)s",datefmt="%H:%M:%S")
+    try:
+        main()
+    except Exception as exc:
+        # Never log HTTP exceptions with credential-bearing URLs.
+        LOG.error("Stopped (%s)",type(exc).__name__)
+        raise SystemExit(1) from None
