@@ -16,4 +16,5 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt
-      - run: python -u scan.py --probe
+      - run: python -m unittest -v
+      - run: python -u scan.py --probe --cycles 3
